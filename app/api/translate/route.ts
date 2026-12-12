@@ -38,6 +38,44 @@ function systemPrompt(styleGuide: string, role: string) {
     .join("\n");
 }
 
+// Anthropic 오류 응답을 원인별 한국어 메시지로 바꿔요.
+// 서버 로그에는 상태 코드와 오류 종류만 남기고, 키·입력 내용은 남기지 않아요.
+async function describeApiError(res: Response): Promise<{ status: number; message: string }> {
+  let type = "";
+  let detail = "";
+  try {
+    const body = (await res.json()) as { error?: { type?: string; message?: string } };
+    type = body.error?.type ?? "";
+    detail = body.error?.message ?? "";
+  } catch {
+    // 본문이 JSON이 아니면 상태 코드만으로 판단
+  }
+  console.error(`[translate] Anthropic API error status=${res.status} type=${type || "unknown"}`);
+
+  const lower = detail.toLowerCase();
+  if (res.status === 401 || type === "authentication_error")
+    return { status: 401, message: "API 키가 올바르지 않아요." };
+  if (lower.includes("credit balance") || type === "billing_error")
+    return {
+      status: 402,
+      message: "API 크레딧이 부족해요. Anthropic 콘솔 결제 페이지(console.anthropic.com/settings/billing)에서 충전해 주세요.",
+    };
+  if (res.status === 403 || type === "permission_error")
+    return { status: 403, message: "이 API 키로는 이 모델을 쓸 권한이 없어요." };
+  if (res.status === 404 || type === "not_found_error" || (res.status === 400 && lower.includes("model")))
+    return { status: 502, message: "모델 설정을 확인해 주세요(ANTHROPIC_MODEL)." };
+  if (res.status === 429 || type === "rate_limit_error")
+    return { status: 429, message: "요청이 많아요. 잠시 후 다시 시도해 주세요." };
+  if (res.status === 529 || type === "overloaded_error")
+    return { status: 503, message: "Claude 서버가 지금 붐벼요. 잠시 후 다시 시도해 주세요." };
+  if (res.status === 400)
+    return {
+      status: 400,
+      message: detail ? `요청이 거절됐어요: ${detail.slice(0, 200)}` : "요청이 거절됐어요. 잠시 후 다시 시도해 주세요.",
+    };
+  return { status: 502, message: "번역 중 문제가 생겼어요. 잠시 후 다시 시도해 주세요." };
+}
+
 export async function POST(req: NextRequest) {
   let body: unknown;
   try {
@@ -90,16 +128,8 @@ export async function POST(req: NextRequest) {
     });
 
     if (!res.ok) {
-      const status = res.status;
-      const msg =
-        status === 401
-          ? "API 키가 올바르지 않아요."
-          : status === 429
-            ? "요청이 많아요. 잠시 후 다시 시도해 주세요."
-            : status === 404 || status === 400
-              ? "모델 설정을 확인해 주세요(ANTHROPIC_MODEL)."
-              : "번역 중 문제가 생겼어요. 잠시 후 다시 시도해 주세요.";
-      return NextResponse.json({ error: msg }, { status: status === 401 ? 401 : 502 });
+      const { status, message } = await describeApiError(res);
+      return NextResponse.json({ error: message }, { status });
     }
 
     const data = (await res.json()) as { content?: { type: string; text?: string }[] };
